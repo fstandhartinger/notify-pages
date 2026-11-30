@@ -11,6 +11,13 @@ Private, unlisted copy pages for Florian's Telegram notification cards.
 
 This repository holds code only — never page content.
 
+Miner-question Details pages can explicitly enable media. The authenticated publisher uses
+`PUT /api/pages/<id>/media/{picture,video,voice,chapters}` with PNG, MP4, MP3 or JSON bytes. Readers
+use `/p/<id>/media/<kind>` under the same unlisted page ID and expiry. The page displays
+the picture and video when available, or the voice recording when there is no video. A
+chapter payload is a list of up to eight `{"seconds": 0, "label": "Die Frage"}` entries,
+with strictly increasing integer offsets from 0 to 59.
+
 Optional `aid` and `linked_ids` metadata in the authenticated page upload add a muted card badge
 and related-artifact chips. IDs are validated as six lowercase hexadecimal digits. The app badge
 is a#d2497e (`artifacts.manifest.json`); badges copy their ID and need no external script or network
