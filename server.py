@@ -5,12 +5,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from artifact_ui import decorate, valid
 
 import hmac
+import html as html_lib
 import json
 import secrets
 import math
 import os
 import re
 import socket
+import tempfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -21,6 +23,14 @@ DIR = os.environ.get("PAGES_DIR", "/tmp/pages")
 MAX_BODY = 2 * 1024 * 1024
 MAX_AGE = 31 * 86400
 ID_RE = re.compile(r"^[A-Za-z0-9_-]{32,64}$")
+MEDIA_RE = re.compile(r"/(?:p|api/pages)/([A-Za-z0-9_-]{32,64})/media/(picture|video|voice|chapters)")
+MEDIA_SLOT = '<!--ASKQ-MEDIA-->'
+MEDIA = {
+    "picture": ("image/png", 1024 * 1024),
+    "video": ("video/mp4", 12 * 1024 * 1024),
+    "voice": ("audio/mpeg", 2 * 1024 * 1024),
+    "chapters": ("application/json", 8192),
+}
 MISS_LIMIT, MISS_WINDOW = 30, 600
 _misses = {}
 _lock = threading.Lock()
@@ -34,6 +44,7 @@ BASE_HEADERS = {
 }
 PAGE_CSP = ("default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; "
             "connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+MEDIA_CSP = PAGE_CSP.replace("img-src data:", "img-src data: 'self'; media-src 'self'")
 
 # Decision presses (9 Nov 2026). The page only QUEUES a press together with the Telegram Mini App initData the
 # browser got from Telegram. This server holds no Telegram secret and decides nothing: Sandy fetches the queue
@@ -94,6 +105,93 @@ def _path(page_id):
     return os.path.join(DIR, page_id + ".json")
 
 
+def _media_path(page_id, kind):
+    return os.path.join(DIR, page_id + "." + kind)
+
+
+def _media_enabled(page):
+    return bool(page and page.get("askq_media") is True)
+
+
+def _media_html(page_id):
+    url = f"/p/{page_id}/media/"
+    elements = []
+    if os.path.isfile(_media_path(page_id, "picture")):
+        elements.append(f'<figure><a href="{url}picture"><img src="{url}picture" loading="lazy" '
+                        'alt="Übersicht der Miner-Themen mit markiertem Thema dieser Frage"></a>'
+                        '<figcaption>Für die große Ansicht auf das Bild tippen.</figcaption></figure>')
+    if os.path.isfile(_media_path(page_id, "video")):
+        elements.append(f'<video controls playsinline preload="metadata" src="{url}video" '
+                        'aria-label="Kurzes Erklärvideo" lang="de"></video>')
+    elif os.path.isfile(_media_path(page_id, "voice")):
+        elements.append(f'<audio controls preload="metadata" src="{url}voice" '
+                        'aria-label="Kurze Spracherklärung" lang="de"></audio>')
+    if not elements:
+        return ""
+    try:
+        chapters = _chapters(Path(_media_path(page_id, "chapters")).read_bytes())
+    except (OSError, ValueError):
+        chapters = []
+    if chapters:
+        rows = []
+        for seconds, label in chapters:
+            stamp = f"0:{seconds:02d}"
+            label = html_lib.escape(label)
+            rows.append(f'<li><span class="tt">{stamp}</span><button class="tt" type="button" data-askq-time="{seconds}" '
+                        f'aria-label="Kapitel {label} ab {stamp} abspielen" hidden>{stamp}</button><span class="te">{label}</span></li>')
+        elements.append('<section class="viz askq-chapters"><h2 class="lb">Kapitel der Erklärung</h2><ol class="tl">'
+                        + "".join(rows) + '</ol></section>')
+    return '<section class="blk askq-media" aria-labelledby="askq-media-title">' \
+        '<h2 class="lb" id="askq-media-title">Bild und Erklärung</h2>' + "".join(elements) + '</section>'
+
+
+def _chapters(raw):
+    source = json.loads(raw)
+    if not isinstance(source, list) or not 1 <= len(source) <= 8:
+        raise ValueError("chapters")
+    rows, last = [], -1
+    for item in source:
+        if not isinstance(item, dict):
+            raise ValueError("chapter")
+        seconds, label = item.get("seconds"), item.get("label")
+        if type(seconds) is not int or not last < seconds < 60 or not isinstance(label, str):
+            raise ValueError("chapter")
+        label = label.strip()
+        if not 1 <= len(label) <= 100 or not label.isprintable():
+            raise ValueError("chapter label")
+        label.encode("utf-8")  # Reject JSON unicode escapes that cannot make valid HTML.
+        rows.append((seconds, label))
+        last = seconds
+    return rows
+
+
+def _media_signature(kind, raw):
+    if kind == "picture":
+        return raw.startswith(b"\x89PNG\r\n\x1a\n")
+    if kind == "video":
+        return raw[4:8] == b"ftyp"
+    if kind == "chapters":
+        try:
+            _chapters(raw)
+        except ValueError:
+            return False
+        return True
+    return raw.startswith(b"ID3") or (len(raw) >= 2 and raw[0] == 255 and raw[1] & 0xe0 == 0xe0)
+
+
+def _range(header, size):
+    """Return the inclusive byte range for a single HTTP range request."""
+    m = re.fullmatch(r"bytes=([0-9]{0,12})-([0-9]{0,12})", header)
+    if not m or not any(m.groups()):
+        raise ValueError("range")
+    left, right = m.groups()
+    start = int(left) if left else max(0, size - int(right))
+    end = min(size - 1, int(right)) if left and right else size - 1
+    if start > end:
+        raise ValueError("range")
+    return start, end
+
+
 def _load(page_id):
     try:
         with open(_path(page_id), encoding="utf-8") as fh:
@@ -115,6 +213,11 @@ def purge():
             for name in os.listdir(DIR):
                 if name.endswith(".json"):
                     _load(name[:-5])
+                page_id, _, kind = name.rpartition(".")
+                if kind in MEDIA and ID_RE.fullmatch(page_id):
+                    with _lock:
+                        if not _media_enabled(_load(page_id)):
+                            Path(DIR, name).unlink(missing_ok=True)
         except OSError:
             pass
         time.sleep(3600)
@@ -124,7 +227,8 @@ class Handler(logkit.HTTPLogMixin, BaseHTTPRequestHandler):
     # Structured access lines (logging standard, AGENTS.md). Page ids are the secret: masked in every path; no IPs/UAs.
     logkit_ip = False
     logkit_ua = False
-    logkit_path_mask = staticmethod(lambda p: re.sub(r'^/api/press/[^/]+/[^/]+', '/api/press/:id/:id', re.sub(r'^/p/[^/]+', '/p/:id', p)))
+    logkit_path_mask = staticmethod(lambda p: re.sub(r'^/api/press/[^/]+/[^/]+', '/api/press/:id/:id',
+                                                   re.sub(r'^(/p|/api/pages)/[^/]+', r'\1/:id', p)))
 
     server_version = "pages"
     timeout = 15
@@ -139,14 +243,17 @@ class Handler(logkit.HTTPLogMixin, BaseHTTPRequestHandler):
         return (self.headers.get("X-Forwarded-For") or self.client_address[0]).split(",")[-1].strip()
 
     def _send(self, code, body=b"", ctype="text/plain; charset=utf-8", extra=None):
+        self._headers(code, len(body), ctype, extra)
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def _headers(self, code, size, ctype, extra):
         self.send_response(code)
         for k, v in {**BASE_HEADERS, **(extra or {})}.items():
             self.send_header(k, v)
         self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Content-Length", str(size))
         self.end_headers()
-        if self.command != "HEAD":
-            self.wfile.write(body)
 
     def _authorized(self):
         got = self.headers.get("Authorization", "")
@@ -173,12 +280,19 @@ class Handler(logkit.HTTPLogMixin, BaseHTTPRequestHandler):
             return self._send(200, b"ok")
         if path == "/robots.txt":
             return self._send(200, b"User-agent: *\nDisallow: /\n")
+        media = MEDIA_RE.fullmatch(path) if path.startswith("/p/") else None
+        if media:
+            return self._get_media(*media.groups())
         m = re.match(r"^/p/([^/]+)/?$", path)
         if m and ID_RE.match(m.group(1)):
             page = _load(m.group(1))
             if page:
-                return self._send(200, with_state(page).encode("utf-8"), "text/html; charset=utf-8",
-                                  {"Content-Security-Policy": PAGE_CSP})
+                source, csp = with_state(page), PAGE_CSP
+                if _media_enabled(page):
+                    source = source.replace(MEDIA_SLOT, _media_html(m.group(1)), 1)
+                    csp = MEDIA_CSP
+                return self._send(200, source.encode("utf-8"), "text/html; charset=utf-8",
+                                  {"Content-Security-Policy": csp})
         m = re.match(r"^/api/press/([^/]+)/([^/]+)$", path)
         if m and ID_RE.match(m.group(1)) and PRESS_ID_RE.match(m.group(2)):
             with _press_cv:
@@ -215,6 +329,41 @@ class Handler(logkit.HTTPLogMixin, BaseHTTPRequestHandler):
             return self._send(200, json.dumps({"presses": out}).encode(), "application/json")
         return self._miss()
 
+    def _get_media(self, page_id, kind):
+        if not _media_enabled(_load(page_id)):
+            return self._miss()
+        try:
+            asset = open(_media_path(page_id, kind), "rb")
+        except FileNotFoundError:
+            return self._send(404, b"no media")
+        with asset:
+            size = os.fstat(asset.fileno()).st_size
+            headers = {"Accept-Ranges": "bytes", "Cross-Origin-Resource-Policy": "same-origin"}
+            content_type = MEDIA[kind][0]
+            requested = self.headers.get("Range")
+            start, end, code = 0, size - 1, 200
+            if requested:
+                try:
+                    start, end = _range(requested, size)
+                except ValueError:
+                    return self._send(416, b"", extra={**headers, "Content-Range": f"bytes */{size}"})
+                code = 206
+                headers["Content-Range"] = f"bytes {start}-{end}/{size}"
+            remaining = end - start + 1
+            self._headers(code, remaining, content_type, headers)
+            if self.command == "HEAD":
+                return
+            asset.seek(start)
+            while remaining:
+                block = asset.read(min(remaining, 64 * 1024))
+                if not block:
+                    break
+                try:
+                    self.wfile.write(block)
+                except (BrokenPipeError, ConnectionResetError):
+                    break  # Mobile players routinely cancel a range and request another.
+                remaining -= len(block)
+
     def _body(self):
         size = int(self.headers.get("Content-Length") or 0)
         if size <= 0 or size > MAX_BODY:
@@ -225,6 +374,9 @@ class Handler(logkit.HTTPLogMixin, BaseHTTPRequestHandler):
         m = re.match(r"^/api/pages/([^/]+)$", self.path)
         if not self._authorized():
             return self._send(401, b"unauthorized")
+        media = MEDIA_RE.fullmatch(self.path) if self.path.startswith("/api/pages/") else None
+        if media:
+            return self._put_media(*media.groups())
         sm = re.match(r"^/api/pages/([^/]+)/state$", self.path)
         if sm and ID_RE.match(sm.group(1)):
             return self._put_state(sm.group(1))
@@ -247,6 +399,8 @@ class Handler(logkit.HTTPLogMixin, BaseHTTPRequestHandler):
         tmp = _path(m.group(1)) + ".tmp"
         with open(tmp, "w", encoding="utf-8") as fh:
             metadata = {"html": html, "expires": expires}
+            if data.get("askq_media") is True and MEDIA_SLOT in html:
+                metadata["askq_media"] = True
             if valid(data.get('aid')):
                 metadata['aid'] = data['aid']
             if isinstance(data.get('linked_ids'), list):
@@ -265,6 +419,34 @@ class Handler(logkit.HTTPLogMixin, BaseHTTPRequestHandler):
                     metadata[key] = previous[key]
             json.dump(metadata, fh)
         os.replace(tmp, _path(m.group(1)))
+
+    def _put_media(self, page_id, kind):
+        if not _media_enabled(_load(page_id)):
+            return self._send(404, b"no media page")
+        content_type, limit = MEDIA[kind]
+        if self.headers.get("Content-Type") != content_type:
+            return self._send(415, b"bad media type")
+        try:
+            size = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            return self._send(400, b"bad size")
+        if not 0 < size <= limit:
+            return self._send(413, b"bad size")
+        raw = self.rfile.read(size)
+        if len(raw) != size or not _media_signature(kind, raw):
+            return self._send(400, b"bad media")
+        with tempfile.NamedTemporaryFile(dir=DIR, delete=False) as asset:
+            tmp = Path(asset.name)
+            try:
+                asset.write(raw)
+                asset.flush()
+                with _lock:
+                    if not _media_enabled(_load(page_id)):
+                        return self._send(404, b"no media page")
+                    os.replace(tmp, _media_path(page_id, kind))
+            finally:
+                tmp.unlink(missing_ok=True)
+        self._send(200, b"stored")
 
     def _put_state(self, page_id):
         try:
@@ -359,21 +541,31 @@ class Handler(logkit.HTTPLogMixin, BaseHTTPRequestHandler):
         if not self._authorized():
             return self._send(401, b"unauthorized")
         try:
-            ids = [i for i in self._body()["ids"] if isinstance(i, str) and ID_RE.match(i)][:5000]
+            data = self._body()
+            ids = [i for i in data["ids"] if isinstance(i, str) and ID_RE.fullmatch(i)][:5000]
+            assets = data.get("media", {})
+            if not isinstance(assets, dict):
+                raise ValueError("media")
         except Exception:
             return self._send(400, b"bad body")
         missing = [i for i in ids if not os.path.isfile(_path(i))]
-        self._send(200, json.dumps({"missing": missing}).encode(), "application/json")
+        result = {"missing": missing}
+        if assets:
+            missing_media = {i: [kind for kind in MEDIA if kind in assets[i] and not os.path.isfile(_media_path(i, kind))]
+                             for i in ids if isinstance(assets.get(i), list)}
+            result["missing_media"] = {i: kinds for i, kinds in missing_media.items() if kinds}
+        self._send(200, json.dumps(result).encode(), "application/json")
 
     def do_DELETE(self):
         m = re.match(r"^/api/pages/([^/]+)$", self.path)
         if not self._authorized():
             return self._send(401, b"unauthorized")
         if m and ID_RE.match(m.group(1)):
-            try:
-                os.remove(_path(m.group(1)))
-            except OSError:
-                pass
+            with _lock:
+                page_id = m.group(1)
+                Path(_path(page_id)).unlink(missing_ok=True)
+                for kind in MEDIA:
+                    Path(_media_path(page_id, kind)).unlink(missing_ok=True)
         self._send(200, b"deleted")
 
 
