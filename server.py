@@ -53,7 +53,8 @@ MEDIA_CSP = PAGE_CSP.replace("img-src data:", "img-src data: 'self'; media-src '
 PRESS_TTL, PRESS_DONE_TTL, PRESS_REDELIVER = 180, 120, 20
 PRESS_IP_LIMIT, PRESS_PAGE_PENDING, PRESS_TOTAL = 12, 5, 300
 PRESS_ID_RE = re.compile(r"^[A-Za-z0-9_-]{22,32}$")
-PRESS_STATUSES = ("applied", "already", "closed", "denied", "submitted", "retry")
+PRESS_STATUSES = ("applied", "already", "closed", "denied", "submitted", "retry", "confirm")
+PRESS_TEXT_MAX = 1000
 _presses = {}
 _press_hits = {}
 _press_cv = threading.Condition()
@@ -91,6 +92,18 @@ def press_open(page):
     return n
 
 
+def text_open(page):
+    """A free-text answer may be queued while the card's ask is open (choice cards and text asks alike)."""
+    state = page.get("state") if isinstance(page.get("state"), dict) else {}
+    decision = state.get("decision") if isinstance(state.get("decision"), dict) else {}
+    if not (page.get("reply_text") is True or isinstance(page.get("decision_n"), int)):
+        return False
+    if state.get("decided") or state.get("closed") or decision.get("open") is not True:
+        return False
+    expires = decision.get("expires")
+    return not (isinstance(expires, (int, float)) and time.time() > expires)
+
+
 def _press_gc(now):
     for key in [k for k, v in _presses.items()
                 if now - v["ts"] > PRESS_TTL or (v["status"] != "pending" and now - v.get("done", now) > PRESS_DONE_TTL)]:
@@ -110,7 +123,18 @@ def _media_path(page_id, kind):
 
 
 def _media_enabled(page):
-    return bool(page and page.get("askq_media") is True)
+    # askq_media: miner-question pages (picture/video/voice/chapters, server-built block in MEDIA_SLOT).
+    # card_audio (2 Dec 2026, card-detail-audio): any card page may carry ONE explanatory "voice" track; the page HTML
+    # itself (built on Sandy) holds the player, so the server only stores and serves the bytes.
+    return bool(page and (page.get("askq_media") is True or page.get("card_audio") is True))
+
+
+def _media_allowed(page, kind):
+    if not page:
+        return False
+    if page.get("askq_media") is True:
+        return True
+    return page.get("card_audio") is True and kind == "voice"
 
 
 def _media_html(page_id):
@@ -216,7 +240,7 @@ def purge():
                 page_id, _, kind = name.rpartition(".")
                 if kind in MEDIA and ID_RE.fullmatch(page_id):
                     with _lock:
-                        if not _media_enabled(_load(page_id)):
+                        if not _media_allowed(_load(page_id), kind):
                             Path(DIR, name).unlink(missing_ok=True)
         except OSError:
             pass
@@ -288,8 +312,9 @@ class Handler(logkit.HTTPLogMixin, BaseHTTPRequestHandler):
             page = _load(m.group(1))
             if page:
                 source, csp = with_state(page), PAGE_CSP
-                if _media_enabled(page):
+                if page.get("askq_media") is True:
                     source = source.replace(MEDIA_SLOT, _media_html(m.group(1)), 1)
+                if _media_enabled(page):
                     csp = MEDIA_CSP
                 return self._send(200, source.encode("utf-8"), "text/html; charset=utf-8",
                                   {"Content-Security-Policy": csp})
@@ -324,13 +349,13 @@ class Handler(logkit.HTTPLogMixin, BaseHTTPRequestHandler):
                     _press_cv.wait(min(5.0, deadline - now))
                 for _k, v in due:
                     v["delivered"] = now
-                out = [{"id": k, "page_id": v["page_id"], "choice": v["choice"], "init_data": v["init_data"], "ts": v["ts"]}
-                       for k, v in due]
+                out = [{"id": k, "page_id": v["page_id"], "choice": v["choice"], "init_data": v["init_data"], "ts": v["ts"],
+                        **({"text": v["text"]} if "text" in v else {})} for k, v in due]
             return self._send(200, json.dumps({"presses": out}).encode(), "application/json")
         return self._miss()
 
     def _get_media(self, page_id, kind):
-        if not _media_enabled(_load(page_id)):
+        if not _media_allowed(_load(page_id), kind):
             return self._miss()
         try:
             asset = open(_media_path(page_id, kind), "rb")
@@ -401,6 +426,10 @@ class Handler(logkit.HTTPLogMixin, BaseHTTPRequestHandler):
             metadata = {"html": html, "expires": expires}
             if data.get("askq_media") is True and MEDIA_SLOT in html:
                 metadata["askq_media"] = True
+            if data.get("card_audio") is True:
+                metadata["card_audio"] = True
+            if data.get("reply_text") is True:
+                metadata["reply_text"] = True
             if valid(data.get('aid')):
                 metadata['aid'] = data['aid']
             if isinstance(data.get('linked_ids'), list):
@@ -412,7 +441,7 @@ class Handler(logkit.HTTPLogMixin, BaseHTTPRequestHandler):
                 metadata['state'] = data['state']
             previous = _load(m.group(1)) or {}
             old_state = previous.get('state') if isinstance(previous.get('state'), dict) else {}
-            for key in ('decision_n', 'state'):
+            for key in ('decision_n', 'state', 'reply_text'):
                 # a later upload without these (footer update, resync of an older record) never reopens or forgets a
                 # decision, and a full upload never replaces a decided/closed state (only PUT .../state may)
                 if key in previous and (key not in metadata or (key == 'state' and (old_state.get('decided') or old_state.get('closed')))):
@@ -421,7 +450,7 @@ class Handler(logkit.HTTPLogMixin, BaseHTTPRequestHandler):
         os.replace(tmp, _path(m.group(1)))
 
     def _put_media(self, page_id, kind):
-        if not _media_enabled(_load(page_id)):
+        if not _media_allowed(_load(page_id), kind):
             return self._send(404, b"no media page")
         content_type, limit = MEDIA[kind]
         if self.headers.get("Content-Type") != content_type:
@@ -441,7 +470,7 @@ class Handler(logkit.HTTPLogMixin, BaseHTTPRequestHandler):
                 asset.write(raw)
                 asset.flush()
                 with _lock:
-                    if not _media_enabled(_load(page_id)):
+                    if not _media_allowed(_load(page_id), kind):
                         return self._send(404, b"no media page")
                     os.replace(tmp, _media_path(page_id, kind))
             finally:
@@ -484,16 +513,22 @@ class Handler(logkit.HTTPLogMixin, BaseHTTPRequestHandler):
             if size <= 0 or size > 8192:
                 raise ValueError("size")
             data = json.loads(self.rfile.read(size))
-            choice, init_data = data["choice"], data["init_data"]
-            assert isinstance(choice, int) and not isinstance(choice, bool)
-            assert isinstance(init_data, str) and 20 <= len(init_data) <= 4096
+            choice, init_data, text = data.get("choice"), data.get("init_data", ""), data.get("text")
+            assert isinstance(init_data, str) and (init_data == "" or 20 <= len(init_data) <= 4096)
+            if text is None:
+                assert isinstance(choice, int) and not isinstance(choice, bool)
+            else:
+                # free-text answer (2 Dec 2026): carried to Sandy, which shows it to Florian in Telegram for confirmation
+                assert choice is None and isinstance(text, str) and 1 <= len(text.strip()) <= PRESS_TEXT_MAX
         except Exception:
             return self._send(400, b"bad body")
         page = _load(page_id)
         if not page:
             return self._miss()
-        n = press_open(page)
-        if not 0 <= choice < n:
+        if text is None:
+            if not 0 <= choice < press_open(page):
+                return self._send(409, b"closed")
+        elif not text_open(page):
             return self._send(409, b"closed")
         with _press_cv:
             _press_gc(now)
@@ -502,6 +537,8 @@ class Handler(logkit.HTTPLogMixin, BaseHTTPRequestHandler):
                 return self._send(429, b"Too many requests")
             press_id = secrets.token_urlsafe(18)
             _presses[press_id] = {"page_id": page_id, "choice": choice, "init_data": init_data, "ts": now, "status": "pending"}
+            if text is not None:
+                _presses[press_id]["text"] = text.strip()
             _press_cv.notify_all()
         self._send(200, json.dumps({"id": press_id}).encode(), "application/json")
 
@@ -519,6 +556,7 @@ class Handler(logkit.HTTPLogMixin, BaseHTTPRequestHandler):
             press["status"] = status
             press["done"] = time.time()
             press["init_data"] = ""
+            press.pop("text", None)
             for key, limit in (("label", 64), ("message", 240)):
                 if isinstance(data.get(key), str):
                     press[key] = data[key][:limit]
